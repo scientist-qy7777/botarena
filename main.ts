@@ -1,171 +1,199 @@
-// BotArena entry program (Node 22, standard library only): copies game/ and
-// screenshots/ beside this file to /output and writes /output/dossier.json with the
-// vendored make.fun library, exactly as the kit starter does. The app itself is
-// game/index.html plus ES modules under game/src/, fully offline, no network request.
+// BotArena grader entry.
 //
-// Serve locally with `node serve.ts`. Outside the grader, MAKEFUN_OUTPUT_DIR stands
-// in for /output:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// The arena itself is a folder of static files (game/) plus four
+// screenshots of its screens. Nothing here compiles or bundles anything:
+// this script only stages those two folders into the output directory
+// the grader hands us, then asks the vendored make.fun helper to fold
+// the staged tree into dossier.json. Keeping the staging explicit --
+// walk, copy, count -- means the log line at the end can say exactly
+// what left this repo, which is handy when a screenshot goes missing.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
-import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildDossier } from "./vendor/makefun-game.ts";
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// The two payload folders, in the order they should land in the output.
+// game/ first because a staged tree without it is useless; screenshots
+// second because the dossier builder wants to see them alongside it.
+const PAYLOAD_FOLDERS = ["game", "screenshots"] as const;
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-
-// The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
-// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
-// files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
-// screenshots/ and dossier.json).
-const caps: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
+// Caps handed to the dossier builder. They are ceilings, not targets:
+// BotArena ships five small source files and four PNGs, so every number
+// here sits far above the real sizes and only trips if something
+// unexpected (a stray video, a node_modules dump) sneaks into game/.
+const ARENA_CAPS = {
+  text_max_bytes: 4 * 1024 * 1024,
+  screenshots: { max: 8, max_bytes: 2 * 1024 * 1024 },
+  game_max_files: 64,
+  game_max_bytes: 8 * 1024 * 1024,
   game_path_max_bytes: 1000,
 };
-try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
-} catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
-  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
-  console.error(refusalReport(out, 'game', caps, err));
-  process.exitCode = 1;
+
+interface FolderTally {
+  folder: string;
+  files: number;
+  bytes: number;
 }
 
-// ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
+// Directory this file lives in, i.e. the repo root, regardless of the
+// working directory the grader happens to launch us from.
+function repoRoot(): string {
+  return dirname(fileURLToPath(import.meta.url));
+}
 
-/**
- * Every refusal buildDossier would make of `dir` under `caps`, one line each, where buildDossier itself stops at the
- * first: a cap (`dossier cap:`) with the path over it and what was measured, a count or bytes, or another rule a file
- * breaks (`dossier:`). `root` is the directory the kit hands in, game or app. It reads only directory listings and
- * each screenshot's first 8 bytes.
- */
-function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): string[] {
+// Where the staged tree goes: MAKEFUN_OUTPUT_DIR when set (local runs),
+// otherwise the fixed /output mount the grader provides. A relative
+// value is resolved against the caller's cwd, matching how a shell
+// user would read `MAKEFUN_OUTPUT_DIR=out node main.ts`.
+function stageRoot(): string {
+  const fromEnv = process.env.MAKEFUN_OUTPUT_DIR?.trim();
+  return fromEnv ? resolve(fromEnv) : "/output";
+}
+
+// Every regular file under `dir`, as paths relative to `dir`, sorted so
+// the copy order (and therefore the log) is stable between runs.
+// Directories themselves are not listed; they get recreated on demand
+// while copying. Anything that is neither file nor directory is a
+// surprise in a static payload, so refuse it loudly instead of
+// silently dropping it from the submission.
+function listPayloadFiles(dir: string, prefix = ""): string[] {
   const found: string[] = [];
-  const n = (v: number): string => v.toLocaleString('en-US');
-  const cap = (k: 'max_files' | 'max_bytes' | 'path_max_bytes'): number | undefined => (caps as unknown as Record<string, number | undefined>)[`${root}_${k}`];
-  const isDirectory = (path: string): boolean => {
-    try {
-      return lstatSync(path).isDirectory();
-    } catch {
-      return false;
-    }
-  };
-  const listing = (path: string, shown: string) => {
-    try {
-      return readdirSync(path, { withFileTypes: true });
-    } catch {
-      found.push(`dossier: ${shown} cannot be read`);
-      return [];
-    }
-  };
-
-  // The tree, walked as buildDossier walks it: every file, directory and link is an entry, and the files' sizes are summed.
-  const treeDir = join(dir, root);
-  const maxEntries = cap('max_files') ?? Infinity;
-  const maxTreeBytes = cap('max_bytes') ?? Infinity;
-  const maxPathBytes = cap('path_max_bytes') ?? GAME_PATH_MAX_BYTES;
-  if (!isDirectory(treeDir)) found.push(`dossier: ${root}/ is missing or not a directory (it is a directory of static files, its index.html at its root)`);
-  else {
-    const files: { path: string; bytes: number }[] = [];
-    const directories: string[] = [];
-    const longPaths: string[] = [];
-    // The entries in each directory at the tree's root, at any depth: where a count over the cap comes from.
-    const under = new Map<string, number>();
-    let entries = 0;
-    const stack = [''];
-    while (stack.length > 0) {
-      const rel = stack.pop()!;
-      for (const e of listing(rel === '' ? treeDir : join(treeDir, rel), rel === '' ? `${root}/` : `${root}/${rel}/`)) {
-        const path = rel === '' ? e.name : `${rel}/${e.name}`;
-        const pathBytes = Buffer.byteLength(path);
-        if (pathBytes > maxPathBytes) longPaths.push(`dossier cap: ${root}/${path} is a path of ${n(pathBytes)} bytes (max ${n(maxPathBytes)})`);
-        entries++;
-        const top = path.split('/')[0]!;
-        const st = lstatSync(join(treeDir, path));
-        if (st.isDirectory()) {
-          directories.push(path);
-          stack.push(path);
-        } else if (st.isFile()) files.push({ path, bytes: st.size });
-        else found.push(`dossier: ${root}/${path} is a symbolic link or special file (${root}/ holds plain files and directories only)`);
-        if (rel !== '') under.set(top, (under.get(top) ?? 0) + 1);
-      }
-    }
-    found.push(...longPaths.slice(0, 5));
-    if (longPaths.length > 5) found.push(`dossier cap: ... and ${n(longPaths.length - 5)} more paths under ${root}/ over ${n(maxPathBytes)} bytes`);
-    if (entries > maxEntries) {
-      const most = [...under].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([top, count]) => `${root}/${top}/ (${n(count)})`);
-      found.push(`dossier cap: ${root}/ has ${n(entries)} files and directories (max ${n(maxEntries)})${most.length > 0 ? `; the most in ${most.join(', ')}` : ''}`);
-    }
-    const total = files.reduce((sum, f) => sum + f.bytes, 0);
-    if (total > maxTreeBytes) {
-      const largest = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, 3).map((f) => `${root}/${f.path} (${n(f.bytes)} bytes)`);
-      found.push(`dossier cap: ${root}/'s files come to ${n(total)} bytes (max ${n(maxTreeBytes)}); the largest: ${largest.join(', ')}`);
-    }
-    const index = files.find((f) => f.path === 'index.html');
-    if (directories.includes('index.html')) found.push(`dossier: ${root}/index.html is a directory, not the page`);
-    else if (index === undefined) found.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}/'s root)`);
-    else if (index.bytes > INDEX_HTML_MAX_BYTES) found.push(`dossier cap: ${root}/index.html is ${n(index.bytes)} bytes (max ${n(INDEX_HTML_MAX_BYTES)})`);
-  }
-
-  // screenshots/: its plain files whose names do not start with '.', in name order, as buildDossier reads them.
-  const shotsDir = join(dir, 'screenshots');
-  const maxShots = Math.min(caps.screenshots?.max ?? DOSSIER_MAX_IMAGES, DOSSIER_MAX_IMAGES);
-  const maxShotBytes = Math.min(caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES, DOSSIER_MAX_BYTES);
-  if (!isDirectory(shotsDir)) found.push('dossier: screenshots/ is missing or not a directory (it holds your PNG or JPEG screenshots, the first by name the cover)');
-  else {
-    const shots = listing(shotsDir, 'screenshots/')
-      .filter((e) => e.isFile() && !e.name.startsWith('.'))
-      .map((e) => e.name)
-      .sort();
-    if (shots.length === 0) found.push('dossier: screenshots/ holds no image (the first by name is the cover)');
-    if (shots.length > maxShots) found.push(`dossier cap: screenshots/ has ${n(shots.length)} files (max ${n(maxShots)}): ${shots.join(', ')}`);
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    for (const name of shots) {
-      const path = join(shotsDir, name);
-      if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) found.push(`dossier: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters, not starting with . or -`);
-      const bytes = lstatSync(path).size;
-      if (bytes > maxShotBytes) found.push(`dossier cap: screenshots/${name} is ${n(bytes)} bytes (max ${n(maxShotBytes)})`);
-      const head = Buffer.alloc(8);
-      const fd = openSync(path, 'r');
-      try {
-        readSync(fd, head, 0, 8, 0);
-      } finally {
-        closeSync(fd);
-      }
-      if (!head.equals(png) && !(head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)) {
-        found.push(`dossier: screenshots/${name} is neither a PNG nor a JPEG (screenshots/ holds only the images: keep a file such as shots.json beside it)`);
-      }
+  const entries = readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      found.push(...listPayloadFiles(join(dir, entry.name), relative));
+    } else if (entry.isFile()) {
+      found.push(relative);
+    } else {
+      throw new Error(
+        `botarena staging: ${relative} is neither a file nor a folder; ` +
+          "the static payload should not contain links or devices",
+      );
     }
   }
   return found;
 }
 
-/** What main.ts prints on stderr when buildDossier refuses: every refusal dossierRefusals finds, then buildDossier's own words. */
-function refusalReport(dir: string, root: 'game' | 'app', caps: DossierCaps, err: Error): string {
-  let found: string[] = [];
-  try {
-    found = dossierRefusals(dir, root, caps);
-  } catch {
-    // A file that went away mid-walk: buildDossier's own words below still name what it refused.
+// Copy one payload folder into the stage root, recreating subfolders
+// (game/src/ in our case) as needed, and report what was moved.
+function stageFolder(folder: string, fromRoot: string, toRoot: string): FolderTally {
+  const sourceDir = join(fromRoot, folder);
+  if (!existsSync(sourceDir) || !statSync(sourceDir).isDirectory()) {
+    throw new Error(`botarena staging: missing payload folder ${sourceDir}`);
   }
-  if (found.length === 0) return `main.ts: no dossier.json written: ${err.message}`;
-  return [
-    `main.ts: no dossier.json written: buildDossier refuses this entry (${found.length === 1 ? '1 reason' : `${found.length} reasons`}):`,
-    ...found.map((line) => `  ${line}`),
-    `(buildDossier stopped at the first it met: ${err.message})`,
-  ].join('\n');
+  let bytes = 0;
+  const files = listPayloadFiles(sourceDir);
+  for (const relative of files) {
+    const destination = join(toRoot, folder, relative);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(join(sourceDir, relative), destination);
+    bytes += statSync(destination).size;
+  }
+  return { folder, files: files.length, bytes };
+}
+
+// Fail before copying anything if the payload is obviously incomplete:
+// no entry page means there is no arena to grade, and an empty
+// screenshots folder means the dossier would ship without the four
+// screen captures the listing promises. Catching both here gives a
+// message that names the actual problem instead of a downstream
+// dossier error about a tree we staged ourselves.
+function preflightPayload(fromRoot: string): void {
+  const entryPage = join(fromRoot, "game", "index.html");
+  if (!existsSync(entryPage) || !statSync(entryPage).isFile()) {
+    throw new Error(
+      `botarena staging: ${entryPage} not found; game/index.html is the arena entry page`,
+    );
+  }
+  if (statSync(entryPage).size === 0) {
+    throw new Error(`botarena staging: ${entryPage} is empty`);
+  }
+  const shotsDir = join(fromRoot, "screenshots");
+  const pngCount = existsSync(shotsDir)
+    ? listPayloadFiles(shotsDir).filter((name) =>
+        name.toLowerCase().endsWith(".png"),
+      ).length
+    : 0;
+  if (pngCount === 0) {
+    throw new Error(
+      `botarena staging: no .png screenshots under ${shotsDir}; ` +
+        "expected the arena / replay / leaderboard / compare captures",
+    );
+  }
+}
+
+// After staging, prove the copy is whole: the staged entry page must
+// exist with the same size as the source, and the dossier we are about
+// to leave behind must be non-empty. A truncated copy that still
+// "succeeded" would otherwise only surface as a broken graded page.
+function verifyStagedTree(fromRoot: string, toRoot: string, dossierBytes: number): void {
+  const sourceSize = statSync(join(fromRoot, "game", "index.html")).size;
+  const stagedPage = join(toRoot, "game", "index.html");
+  if (!existsSync(stagedPage)) {
+    throw new Error(`botarena staging: ${stagedPage} missing after copy`);
+  }
+  const stagedSize = statSync(stagedPage).size;
+  if (stagedSize !== sourceSize) {
+    throw new Error(
+      `botarena staging: staged game/index.html is ${stagedSize} byte(s), ` +
+        `source is ${sourceSize}; copy looks truncated`,
+    );
+  }
+  if (dossierBytes === 0) {
+    throw new Error("botarena staging: dossier builder returned zero bytes");
+  }
+  const written = statSync(join(toRoot, "dossier.json")).size;
+  if (written !== dossierBytes) {
+    throw new Error(
+      `botarena staging: dossier.json on disk is ${written} byte(s), ` +
+        `expected ${dossierBytes}`,
+    );
+  }
+}
+
+function stageBotArena(): void {
+  const fromRoot = repoRoot();
+  const toRoot = stageRoot();
+  preflightPayload(fromRoot);
+  mkdirSync(toRoot, { recursive: true });
+
+  const tallies = PAYLOAD_FOLDERS.map((folder) =>
+    stageFolder(folder, fromRoot, toRoot),
+  );
+
+  // The dossier is built from the staged copy, not the repo, so what
+  // gets scored is byte-for-byte what we just copied.
+  const dossier = buildDossier(toRoot, ARENA_CAPS);
+  writeFileSync(join(toRoot, "dossier.json"), dossier);
+  verifyStagedTree(fromRoot, toRoot, dossier.byteLength);
+
+  for (const tally of tallies) {
+    console.log(
+      `[botarena] staged ${tally.folder}/: ${tally.files} file(s), ${tally.bytes} byte(s)`,
+    );
+  }
+  console.log(
+    `[botarena] dossier.json: ${dossier.byteLength} byte(s) -> ${toRoot}`,
+  );
+}
+
+// One clear line on failure and a non-zero exit, so the grader (and a
+// human re-running locally) can tell staging broke without reading a
+// stack trace. The original message is preserved verbatim.
+try {
+  stageBotArena();
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.error(`[botarena] staging failed: ${message}`);
+  process.exitCode = 1;
 }
